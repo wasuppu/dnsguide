@@ -880,11 +880,67 @@ func (p *DnsPacket) Write(buffer *BytePacketBuffer) error {
 	return nil
 }
 
-// lookup performs a DNS query to Google's public DNS server
-func lookup(qname string, qtype QueryType) (*DnsPacket, error) {
-	// Forward queries to Google's public DNS
-	server := "8.8.8.8:53"
+// GetRandomA returns a random A record from the answers section
+func (p *DnsPacket) GetRandomA() net.IP {
+	for _, record := range p.Answers {
+		switch record := record.(type) {
+		case ARecord:
+			if record.Addr != nil && record.Addr.To4() != nil {
+				return record.Addr
+			}
+		}
+	}
+	return nil
+}
 
+// NSEntry represents a name server entry
+type NSEntry struct {
+	Domain string
+	Host   string
+}
+
+// GetNS returns an iterator of name servers in the authorities section
+func (p *DnsPacket) GetNS(qname string) []NSEntry {
+	var nsEntries []NSEntry
+	for _, record := range p.Authorities {
+		switch record := record.(type) {
+		case NSRecord:
+			if strings.HasSuffix(qname, record.Domain) {
+				nsEntries = append(nsEntries, NSEntry{
+					Domain: record.Domain,
+					Host:   record.Host,
+				})
+			}
+		}
+
+	}
+	return nsEntries
+}
+
+// GetResolvedNS returns the IP address for a name server if available in additional records
+func (p *DnsPacket) GetResolvedNS(qname string) net.IP {
+	for _, ns := range p.GetNS(qname) {
+		for _, record := range p.Resources {
+			switch record := record.(type) {
+			case ARecord:
+				if record.Domain == ns.Host && record.Addr != nil {
+					return record.Addr
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (p *DnsPacket) GetUnresolvedNS(qname string) string {
+	for _, ns := range p.GetNS(qname) {
+		return ns.Host
+	}
+	return ""
+}
+
+// lookup performs a DNS query to Google's public DNS server
+func lookup(qname string, qtype QueryType, server string) (*DnsPacket, error) {
 	// Bind a UDP socket
 	conn, err := net.Dial("udp", server)
 	if err != nil {
@@ -923,6 +979,60 @@ func lookup(qname string, qtype QueryType) (*DnsPacket, error) {
 	return DnsPacketFromBuffer(resBuffer)
 }
 
+// RecursiveLookup performs a recursive DNS lookup starting from the root servers
+func recursiveLookup(qname string, qtype QueryType) (*DnsPacket, error) {
+	// Start with a.root-servers.net
+	ns := net.ParseIP("198.41.0.4")
+	if ns == nil {
+		return nil, fmt.Errorf("failed to parse root server IP")
+	}
+
+	for {
+		fmt.Printf("attempting lookup of %v %s with ns %s\n", qtype, qname, ns)
+
+		server := net.JoinHostPort(ns.String(), "53")
+		response, err := lookup(qname, qtype, server)
+		if err != nil {
+			return nil, fmt.Errorf("lookup failed: %v", err)
+		}
+
+		// If there are entries in the answer section, and no errors, we are done!
+		if len(response.Answers) > 0 && response.Header.Rescode == NOERROR {
+			return response, nil
+		}
+
+		// Handle NXDOMAIN
+		if response.Header.Rescode == NXDOMAIN {
+			return response, nil
+		}
+
+		// Try to find a resolved NS record
+		if newNS := response.GetResolvedNS(qname); newNS != nil {
+			ns = newNS
+			continue
+		}
+
+		// If no resolved NS, try to resolve one
+		newNSName := response.GetUnresolvedNS(qname)
+		if newNSName == "" {
+			return response, nil
+		}
+
+		// Recursively resolve the NS hostname
+		recursiveResponse, err := recursiveLookup(newNSName, A)
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve NS %s: %v", newNSName, err)
+		}
+
+		// Get a random A record from the response
+		if newNS := recursiveResponse.GetRandomA(); newNS != nil {
+			ns = newNS
+		} else {
+			return response, nil
+		}
+	}
+}
+
 // Handle a single incoming packet
 func handleQuery(conn *net.UDPConn) error {
 	reqBuffer := NewBytePacketBuffer()
@@ -953,7 +1063,7 @@ func handleQuery(conn *net.UDPConn) error {
 		fmt.Printf("Received query: %+v\n", question)
 
 		// Forward the query
-		result, err := lookup(question.Name, question.Qtype)
+		result, err := recursiveLookup(question.Name, question.Qtype)
 		if err != nil {
 			fmt.Printf("Lookup failed: %v\n", err)
 			packet.Header.Rescode = SERVFAIL
