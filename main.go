@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 )
 
@@ -879,69 +880,147 @@ func (p *DnsPacket) Write(buffer *BytePacketBuffer) error {
 	return nil
 }
 
-func main() {
-	qname := "yahoo.com"
-	qtype := MX
-
-	// Using googles public DNS server
+// lookup performs a DNS query to Google's public DNS server
+func lookup(qname string, qtype QueryType) (*DnsPacket, error) {
+	// Forward queries to Google's public DNS
 	server := "8.8.8.8:53"
 
-	// Build our query packet
+	// Bind a UDP socket
+	conn, err := net.Dial("udp", server)
+	if err != nil {
+		return nil, fmt.Errorf("failed to bind UDP socket: %v", err)
+	}
+	defer conn.Close()
+
+	// Create and prepare the query packet
 	packet := DnsPacket{}
 	packet.Header.ID = 6666
 	packet.Header.Questions = 1
 	packet.Header.RecursionDesired = true
 	packet.Questions = append(packet.Questions, NewDnsQuestion(qname, qtype))
 
-	// Use our new write method to write the packet to a buffer...
+	// Write the packet to buffer
 	reqBuffer := NewBytePacketBuffer()
-	if err := packet.Write(reqBuffer); err != nil {
-		fmt.Println("Error writing packet:", err)
-		return
+	if err = packet.Write(reqBuffer); err != nil {
+		return nil, fmt.Errorf("failed to write packet: %v", err)
 	}
 
-	// Create a UDP connection
-	conn, err := net.Dial("udp", server)
+	// Send the query
+	_, err = conn.Write(reqBuffer.buf[:reqBuffer.pos])
 	if err != nil {
-		fmt.Println("Error creating socket:", err)
-		return
-	}
-	defer conn.Close()
-
-	// ...and send it off to the server:
-	if _, err = conn.Write(reqBuffer.buf[:reqBuffer.pos]); err != nil {
-		fmt.Println("Error sending query:", err)
-		return
+		return nil, fmt.Errorf("failed to send query: %v", err)
 	}
 
-	// Prepare to receive response
+	// Receive response
 	resBuffer := NewBytePacketBuffer()
 	n, err := conn.Read(resBuffer.buf[:])
 	if err != nil {
-		fmt.Println("Error receiving response:", err)
-		return
+		return nil, fmt.Errorf("failed to receive response: %v", err)
 	}
 	resBuffer.pos = uint(n)
 
 	// Parse the response
-	resPacket, err := DnsPacketFromBuffer(resBuffer)
+	return DnsPacketFromBuffer(resBuffer)
+}
+
+// Handle a single incoming packet
+func handleQuery(conn *net.UDPConn) error {
+	reqBuffer := NewBytePacketBuffer()
+
+	// Read incoming packet
+	n, src, err := conn.ReadFromUDP(reqBuffer.buf[:])
 	if err != nil {
-		fmt.Println("Error parsing response:", err)
-		return
+		return fmt.Errorf("failed to read from UDP: %v", err)
+	}
+	reqBuffer.pos = uint(n)
+
+	// Parse the request
+	request, err := DnsPacketFromBuffer(reqBuffer)
+	if err != nil {
+		return fmt.Errorf("failed to parse DNS packet: %v", err)
 	}
 
-	fmt.Printf("header: %+v\n", resPacket.Header)
+	// Prepare response packet
+	packet := DnsPacket{}
+	packet.Header.ID = request.Header.ID
+	packet.Header.RecursionDesired = true
+	packet.Header.RecursionAvailable = true
+	packet.Header.Response = true
 
-	for _, q := range resPacket.Questions {
-		fmt.Printf("question: %+v\n", q)
+	// Process questions
+	if len(request.Questions) > 0 {
+		question := request.Questions[0]
+		fmt.Printf("Received query: %+v\n", question)
+
+		// Forward the query
+		result, err := lookup(question.Name, question.Qtype)
+		if err != nil {
+			fmt.Printf("Lookup failed: %v\n", err)
+			packet.Header.Rescode = SERVFAIL
+		} else {
+			packet.Questions = append(packet.Questions, question)
+			packet.Header.Rescode = result.Header.Rescode
+
+			for _, rec := range result.Answers {
+				fmt.Printf("Answer: %+v\n", rec)
+				packet.Answers = append(packet.Answers, rec)
+			}
+			for _, rec := range result.Authorities {
+				fmt.Printf("Authority: %+v\n", rec)
+				packet.Authorities = append(packet.Authorities, rec)
+			}
+
+			for _, rec := range result.Resources {
+				fmt.Printf("Resource: %+v\n", rec)
+				packet.Resources = append(packet.Resources, rec)
+			}
+		}
+	} else {
+		packet.Header.Rescode = FORMERR
 	}
-	for _, rec := range resPacket.Answers {
-		fmt.Printf("answer: %+v\n", rec)
+
+	// Prepare response
+	resBuffer := NewBytePacketBuffer()
+	if err = packet.Write(resBuffer); err != nil {
+		return fmt.Errorf("failed to write response: %v", err)
 	}
-	for _, rec := range resPacket.Authorities {
-		fmt.Printf("authority: %+v\n", rec)
+
+	l := resBuffer.Pos()
+	data, err := resBuffer.GetRange(0, l)
+	if err != nil {
+		return err
 	}
-	for _, rec := range resPacket.Resources {
-		fmt.Printf("resources: %+v\n", rec)
+
+	// Send response
+	_, err = conn.WriteToUDP(data, src)
+	if err != nil {
+		return fmt.Errorf("failed to send response: %v", err)
+	}
+
+	return nil
+}
+
+func main() {
+	// Bind an UDP socket on port 2053
+	addr, err := net.ResolveUDPAddr("udp", "0.0.0.0:2053")
+	if err != nil {
+		fmt.Printf("Failed to resolve address: %v\n", err)
+		os.Exit(1)
+	}
+
+	conn, err := net.ListenUDP("udp", addr)
+	if err != nil {
+		fmt.Printf("Failed to bind to port: %v\n", err)
+		os.Exit(1)
+	}
+	defer conn.Close()
+
+	fmt.Println("DNS server listening on 0.0.0.0:2053")
+
+	// Handle queries in a loop
+	for {
+		if err := handleQuery(conn); err != nil {
+			fmt.Printf("An error occurred: %v\n", err)
+		}
 	}
 }
