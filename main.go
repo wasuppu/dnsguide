@@ -205,7 +205,7 @@ func (b *BytePacketBuffer) WriteU32(val uint32) error {
 }
 
 func (b *BytePacketBuffer) WriteQname(qname string) error {
-	for _, label := range strings.Split(qname, ".") {
+	for label := range strings.SplitSeq(qname, ".") {
 		l := len(label)
 		if l > 0x3F {
 			return errors.New("single label exceeds 63 characters of length")
@@ -223,6 +223,22 @@ func (b *BytePacketBuffer) WriteQname(qname string) error {
 	}
 
 	return b.WriteU8(0)
+}
+
+func (b *BytePacketBuffer) Set(pos uint, val uint8) error {
+	if pos >= BUFFER_SIZE {
+		return errors.New("end of buffer")
+	}
+	b.buf[pos] = val
+	return nil
+}
+
+func (b *BytePacketBuffer) SetU16(pos uint, val uint16) error {
+	if err := b.Set(pos, uint8(val>>8)); err != nil {
+		return err
+	}
+
+	return b.Set(pos+1, uint8(val&0xFF))
 }
 
 type ResultCode int
@@ -399,12 +415,26 @@ func UNKNOWN(n uint16) QueryType {
 	return QueryType(n)
 }
 
-const A QueryType = 1
+const (
+	A     QueryType = 1
+	NS    QueryType = 2
+	CNAME QueryType = 5
+	MX    QueryType = 15
+	AAAA  QueryType = 28
+)
 
 func QueryTypeFromNum(num uint16) QueryType {
 	switch num {
 	case 1:
 		return A
+	case 2:
+		return NS
+	case 5:
+		return CNAME
+	case 15:
+		return MX
+	case 28:
+		return AAAA
 	default:
 		return UNKNOWN(num)
 	}
@@ -481,6 +511,55 @@ func NewARecord(domain string, addr net.IP, ttl uint32) ARecord {
 
 func (ARecord) isDnsRecord() {}
 
+type NSRecord struct {
+	Domain string
+	Host   string
+	TTL    uint32
+}
+
+func NewNSRecord(domain string, host string, ttl uint32) NSRecord {
+	return NSRecord{Domain: domain, Host: host, TTL: ttl}
+}
+
+func (NSRecord) isDnsRecord() {}
+
+type CnameRecord struct {
+	Domain string
+	Host   string
+	TTL    uint32
+}
+
+func NewCnameRecord(domain string, host string, ttl uint32) CnameRecord {
+	return CnameRecord{Domain: domain, Host: host, TTL: ttl}
+}
+
+func (CnameRecord) isDnsRecord() {}
+
+type MXRecord struct {
+	Domain   string
+	Priosity uint16
+	Host     string
+	TTL      uint32
+}
+
+func NewMXRecord(domain string, priosity uint16, host string, ttl uint32) MXRecord {
+	return MXRecord{Domain: domain, Priosity: priosity, Host: host, TTL: ttl}
+}
+
+func (MXRecord) isDnsRecord() {}
+
+type AAAARecord struct {
+	Domain string
+	Addr   net.IP
+	TTL    uint32
+}
+
+func NewAAAARecord(domain string, addr net.IP, ttl uint32) AAAARecord {
+	return AAAARecord{Domain: domain, Addr: addr, TTL: ttl}
+}
+
+func (AAAARecord) isDnsRecord() {}
+
 func DnsRecordRead(buffer *BytePacketBuffer) (DnsRecord, error) {
 	var domain string
 	err := buffer.ReadQname(&domain)
@@ -523,6 +602,49 @@ func DnsRecordRead(buffer *BytePacketBuffer) (DnsRecord, error) {
 		)
 
 		return NewARecord(domain, addr, ttl), nil
+	case AAAA:
+		segments := make([]uint16, 8)
+		for i := range 4 {
+			val, err := buffer.ReadU32()
+			if err != nil {
+				return nil, err
+			}
+			segments[i*2] = uint16(val >> 16)
+			segments[i*2+1] = uint16(val & 0xFFFF)
+		}
+		addr := net.IP{
+			byte(segments[0] >> 8), byte(segments[0] & 0xFF),
+			byte(segments[1] >> 8), byte(segments[1] & 0xFF),
+			byte(segments[2] >> 8), byte(segments[2] & 0xFF),
+			byte(segments[3] >> 8), byte(segments[3] & 0xFF),
+			byte(segments[4] >> 8), byte(segments[4] & 0xFF),
+			byte(segments[5] >> 8), byte(segments[5] & 0xFF),
+			byte(segments[6] >> 8), byte(segments[6] & 0xFF),
+			byte(segments[7] >> 8), byte(segments[7] & 0xFF),
+		}
+		return NewAAAARecord(domain, addr, ttl), nil
+	case NS:
+		var ns string
+		if err = buffer.ReadQname(&ns); err != nil {
+			return nil, err
+		}
+		return NewNSRecord(domain, ns, ttl), nil
+	case CNAME:
+		var cname string
+		if err = buffer.ReadQname(&cname); err != nil {
+			return nil, err
+		}
+		return NewCnameRecord(domain, cname, ttl), nil
+	case MX:
+		priority, err := buffer.ReadU16()
+		if err != nil {
+			return nil, err
+		}
+		var mx string
+		if err = buffer.ReadQname(&mx); err != nil {
+			return nil, err
+		}
+		return NewMXRecord(domain, priority, mx, ttl), nil
 	default:
 		buffer.Step(uint(dataLen))
 		return NewUnknownRecord(domain, qtypeNum, dataLen, ttl), nil
@@ -549,9 +671,111 @@ func DnsRecordWrite(record DnsRecord, buffer *BytePacketBuffer) (uint, error) {
 		if err := buffer.WriteU16(4); err != nil {
 			return 0, err
 		}
+
 		ip := r.Addr.To4()
 		if ip == nil {
 			return 0, errors.New("invalid IPv4 address")
+		}
+		for _, octet := range ip {
+			if err := buffer.Write(octet); err != nil {
+				return 0, err
+			}
+		}
+	case NSRecord:
+		if err := buffer.WriteQname(r.Domain); err != nil {
+			return 0, err
+		}
+		if err := buffer.WriteU16(NS.ToNum()); err != nil {
+			return 0, err
+		}
+		if err := buffer.WriteU16(1); err != nil {
+			return 0, err
+		}
+		if err := buffer.WriteU32(r.TTL); err != nil {
+			return 0, err
+		}
+		pos := buffer.Pos()
+		if err := buffer.WriteU16(0); err != nil {
+			return 0, err
+		}
+		if err := buffer.WriteQname(r.Host); err != nil {
+			return 0, err
+		}
+		size := buffer.Pos() - (pos + 2)
+		if err := buffer.SetU16(pos, uint16(size)); err != nil {
+			return 0, err
+		}
+	case CnameRecord:
+		if err := buffer.WriteQname(r.Domain); err != nil {
+			return 0, err
+		}
+		if err := buffer.WriteU16(CNAME.ToNum()); err != nil {
+			return 0, err
+		}
+		if err := buffer.WriteU16(1); err != nil {
+			return 0, err
+		}
+		if err := buffer.WriteU32(r.TTL); err != nil {
+			return 0, err
+		}
+		pos := buffer.Pos()
+		if err := buffer.WriteU16(0); err != nil {
+			return 0, err
+		}
+		if err := buffer.WriteQname(r.Host); err != nil {
+			return 0, err
+		}
+		size := buffer.Pos() - (pos + 2)
+		if err := buffer.SetU16(pos, uint16(size)); err != nil {
+			return 0, err
+		}
+	case MXRecord:
+		if err := buffer.WriteQname(r.Domain); err != nil {
+			return 0, err
+		}
+		if err := buffer.WriteU16(MX.ToNum()); err != nil {
+			return 0, err
+		}
+		if err := buffer.WriteU16(1); err != nil {
+			return 0, err
+		}
+		if err := buffer.WriteU32(r.TTL); err != nil {
+			return 0, err
+		}
+		pos := buffer.Pos()
+		if err := buffer.WriteU16(0); err != nil {
+			return 0, err
+		}
+		if err := buffer.WriteU16(r.Priosity); err != nil {
+			return 0, err
+		}
+		if err := buffer.WriteQname(r.Host); err != nil {
+			return 0, err
+		}
+		size := buffer.Pos() - (pos + 2)
+		if err := buffer.SetU16(pos, uint16(size)); err != nil {
+			return 0, err
+		}
+	case AAAARecord:
+		if err := buffer.WriteQname(r.Domain); err != nil {
+			return 0, err
+		}
+		if err := buffer.WriteU16(AAAA.ToNum()); err != nil {
+			return 0, err
+		}
+		if err := buffer.WriteU16(1); err != nil {
+			return 0, err
+		}
+		if err := buffer.WriteU32(r.TTL); err != nil {
+			return 0, err
+		}
+		if err := buffer.WriteU16(16); err != nil {
+			return 0, err
+		}
+
+		ip := r.Addr.To16()
+		if ip == nil {
+			return 0, errors.New("invalid IPv6 address")
 		}
 		for _, octet := range ip {
 			if err := buffer.Write(octet); err != nil {
@@ -656,9 +880,8 @@ func (p *DnsPacket) Write(buffer *BytePacketBuffer) error {
 }
 
 func main() {
-	// Perform an A query for google.com
-	qname := "google.com"
-	qtype := A
+	qname := "yahoo.com"
+	qtype := MX
 
 	// Using googles public DNS server
 	server := "8.8.8.8:53"
