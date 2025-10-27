@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
 	"strings"
 )
 
@@ -161,6 +160,71 @@ func (b *BytePacketBuffer) ReadQname(outstr *string) (err error) {
 	return nil
 }
 
+func (b *BytePacketBuffer) Write(val uint8) error {
+	if b.pos >= BUFFER_SIZE {
+		return errors.New("end of buffer")
+	}
+
+	b.buf[b.pos] = val
+	b.pos += 1
+
+	return nil
+}
+
+func (b *BytePacketBuffer) WriteU8(val uint8) error {
+	if err := b.Write(val); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (b *BytePacketBuffer) WriteU16(val uint16) error {
+	if err := b.Write(uint8(val >> 8)); err != nil {
+		return err
+	}
+	if err := b.Write(uint8(val & 0xFF)); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (b *BytePacketBuffer) WriteU32(val uint32) error {
+	if err := b.Write(uint8((val >> 24) & 0xFF)); err != nil {
+		return err
+	}
+	if err := b.Write(uint8((val >> 16) & 0xFF)); err != nil {
+		return err
+	}
+	if err := b.Write(uint8((val >> 8) & 0xFF)); err != nil {
+		return err
+	}
+	if err := b.Write(uint8((val >> 0) & 0xFF)); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (b *BytePacketBuffer) WriteQname(qname string) error {
+	for _, label := range strings.Split(qname, ".") {
+		l := len(label)
+		if l > 0x3F {
+			return errors.New("single label exceeds 63 characters of length")
+		}
+
+		if err := b.WriteU8(uint8(l)); err != nil {
+			return err
+		}
+
+		for _, bb := range []byte(label) {
+			if err := b.WriteU8(bb); err != nil {
+				return err
+			}
+		}
+	}
+
+	return b.WriteU8(0)
+}
+
 type ResultCode int
 
 const (
@@ -263,6 +327,68 @@ func (h *DnsHeader) Read(buffer *BytePacketBuffer) error {
 	return nil
 }
 
+func (h *DnsHeader) Write(buffer *BytePacketBuffer) error {
+	if err := buffer.WriteU16(h.ID); err != nil {
+		return err
+	}
+
+	var flag1 uint8
+	if h.RecursionDesired {
+		flag1 |= 1 << 0
+	}
+	if h.TruncatedMessage {
+		flag1 |= 1 << 1
+	}
+	if h.AuthoritativeAnswer {
+		flag1 |= 1 << 2
+	}
+	flag1 |= h.Opcode << 3
+	if h.Response {
+		flag1 |= 1 << 7
+	}
+
+	if err := buffer.WriteU8(flag1); err != nil {
+		return err
+	}
+
+	var flag2 uint8
+	flag2 |= uint8(h.Rescode)
+	if h.CheckingDisabled {
+		flag2 |= 1 << 4
+	}
+	if h.AuthedData {
+		flag2 |= 1 << 5
+	}
+	if h.Z {
+		flag2 |= 1 << 6
+	}
+	if h.RecursionAvailable {
+		flag2 |= 1 << 7
+	}
+
+	if err := buffer.WriteU8(flag2); err != nil {
+		return err
+	}
+
+	if err := buffer.WriteU16(h.Questions); err != nil {
+		return err
+	}
+
+	if err := buffer.WriteU16(h.Answers); err != nil {
+		return err
+	}
+
+	if err := buffer.WriteU16(h.AuthoritativeEntries); err != nil {
+		return err
+	}
+
+	if err := buffer.WriteU16(h.ResourceEntries); err != nil {
+		return err
+	}
+
+	return nil
+}
+
 type QueryType uint16
 
 func (qt QueryType) ToNum() uint16 {
@@ -311,6 +437,19 @@ func (q *DnsQuestion) Read(buffer *BytePacketBuffer) error {
 	}
 
 	return nil
+}
+
+func (q *DnsQuestion) Write(buffer *BytePacketBuffer) error {
+	if err := buffer.WriteQname(q.Name); err != nil {
+		return err
+	}
+
+	typenum := uint16(q.Qtype)
+	if err := buffer.WriteU16(typenum); err != nil {
+		return err
+	}
+
+	return buffer.WriteU16(1)
 }
 
 type DnsRecord interface {
@@ -390,6 +529,42 @@ func DnsRecordRead(buffer *BytePacketBuffer) (DnsRecord, error) {
 	}
 }
 
+func DnsRecordWrite(record DnsRecord, buffer *BytePacketBuffer) (uint, error) {
+	startPos := buffer.Pos()
+
+	switch r := record.(type) {
+	case ARecord:
+		if err := buffer.WriteQname(r.Domain); err != nil {
+			return 0, err
+		}
+		if err := buffer.WriteU16(A.ToNum()); err != nil {
+			return 0, err
+		}
+		if err := buffer.WriteU16(1); err != nil {
+			return 0, err
+		}
+		if err := buffer.WriteU16(uint16(r.TTL)); err != nil {
+			return 0, err
+		}
+		if err := buffer.WriteU16(4); err != nil {
+			return 0, err
+		}
+		ip := r.Addr.To4()
+		if ip == nil {
+			return 0, errors.New("invalid IPv4 address")
+		}
+		for _, octet := range ip {
+			if err := buffer.Write(octet); err != nil {
+				return 0, err
+			}
+		}
+	case UnknownRecord:
+		fmt.Printf("Skipping record: %+v\n", r)
+	}
+
+	return buffer.Pos() - startPos, nil
+}
+
 type DnsPacket struct {
 	Header      DnsHeader
 	Questions   []DnsQuestion
@@ -399,7 +574,9 @@ type DnsPacket struct {
 }
 
 func DnsPacketFromBuffer(buffer *BytePacketBuffer) (*DnsPacket, error) {
+	buffer.Seek(0)
 	result := DnsPacket{}
+
 	err := result.Header.Read(buffer)
 	if err != nil {
 		return nil, err
@@ -441,33 +618,107 @@ func DnsPacketFromBuffer(buffer *BytePacketBuffer) (*DnsPacket, error) {
 	return &result, nil
 }
 
+func (p *DnsPacket) Write(buffer *BytePacketBuffer) error {
+	p.Header.Questions = uint16(len(p.Questions))
+	p.Header.Answers = uint16(len(p.Answers))
+	p.Header.AuthoritativeEntries = uint16(len(p.Authorities))
+	p.Header.ResourceEntries = uint16(len(p.Resources))
+
+	if err := p.Header.Write(buffer); err != nil {
+		return err
+	}
+
+	for _, question := range p.Questions {
+		if err := question.Write(buffer); err != nil {
+			return err
+		}
+	}
+
+	for _, rec := range p.Answers {
+		if _, err := DnsRecordWrite(rec, buffer); err != nil {
+			return err
+		}
+	}
+
+	for _, rec := range p.Authorities {
+		if _, err := DnsRecordWrite(rec, buffer); err != nil {
+			return err
+		}
+	}
+
+	for _, rec := range p.Resources {
+		if _, err := DnsRecordWrite(rec, buffer); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 func main() {
-	f, err := os.Open("response_packet.txt")
-	if err != nil {
-		panic(err)
+	// Perform an A query for google.com
+	qname := "google.com"
+	qtype := A
+
+	// Using googles public DNS server
+	server := "8.8.8.8:53"
+
+	// Build our query packet
+	packet := DnsPacket{}
+	packet.Header.ID = 6666
+	packet.Header.Questions = 1
+	packet.Header.RecursionDesired = true
+	packet.Questions = append(packet.Questions, NewDnsQuestion(qname, qtype))
+
+	// Use our new write method to write the packet to a buffer...
+	reqBuffer := NewBytePacketBuffer()
+	if err := packet.Write(reqBuffer); err != nil {
+		fmt.Println("Error writing packet:", err)
+		return
 	}
 
-	buffer := NewBytePacketBuffer()
-	f.Read(buffer.buf[:])
-
-	packet, err := DnsPacketFromBuffer(buffer)
-
+	// Create a UDP connection
+	conn, err := net.Dial("udp", server)
 	if err != nil {
-		panic(err)
+		fmt.Println("Error creating socket:", err)
+		return
+	}
+	defer conn.Close()
+
+	// ...and send it off to the server:
+	if _, err = conn.Write(reqBuffer.buf[:reqBuffer.pos]); err != nil {
+		fmt.Println("Error sending query:", err)
+		return
 	}
 
-	fmt.Printf("header: %+v\n", packet.Header)
+	// Prepare to receive response
+	resBuffer := NewBytePacketBuffer()
+	n, err := conn.Read(resBuffer.buf[:])
+	if err != nil {
+		fmt.Println("Error receiving response:", err)
+		return
+	}
+	resBuffer.pos = uint(n)
 
-	for _, q := range packet.Questions {
+	// Parse the response
+	resPacket, err := DnsPacketFromBuffer(resBuffer)
+	if err != nil {
+		fmt.Println("Error parsing response:", err)
+		return
+	}
+
+	fmt.Printf("header: %+v\n", resPacket.Header)
+
+	for _, q := range resPacket.Questions {
 		fmt.Printf("question: %+v\n", q)
 	}
-	for _, rec := range packet.Answers {
+	for _, rec := range resPacket.Answers {
 		fmt.Printf("answer: %+v\n", rec)
 	}
-	for _, rec := range packet.Authorities {
+	for _, rec := range resPacket.Authorities {
 		fmt.Printf("authority: %+v\n", rec)
 	}
-	for _, rec := range packet.Resources {
+	for _, rec := range resPacket.Resources {
 		fmt.Printf("resources: %+v\n", rec)
 	}
 }
